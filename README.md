@@ -88,7 +88,7 @@ python -m transnet_shots.selfcheck        # 自检：加载模型、设备测速
 
 - **输入**（所有 POST 接口相同，二选一）：
   - `multipart/form-data`：字段 `file` 上传视频，其余参数作为表单字段；
-  - `multipart/form-data` 或 `application/json`：字段 `url`（http/https）由服务下载视频。
+  - `multipart/form-data` 或 `application/json`：字段 `video_url`（http/https）由服务下载视频（兼容旧字段名 `url`）。
 - **鉴权**：配置了 `TRANSNET_API_KEYS` 时，请求头带 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。`/healthz` 不需要鉴权。
 - **超时**：参数 `timeout_s`（默认 `TRANSNET_TIMEOUT`），从收到请求开始计算，包含下载、排队和处理；到时会终止 ffmpeg 并停止推理，返回 504。
 - **排队**：同时处理 `TRANSNET_MAX_CONCURRENCY` 个，其余排队；排队数超过 `TRANSNET_MAX_QUEUE` 返回 503。
@@ -125,7 +125,7 @@ python -m transnet_shots.selfcheck        # 自检：加载模型、设备测速
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `file` / `url` | | 视频（二选一） |
+| `video_url` / `file` | | 视频（二选一） |
 | `threshold` | 0.5 | 切点阈值（0.01~0.99），越低越敏感 |
 | `many_threshold` | 0.5 | 转场覆盖帧阈值 |
 | `min_gradual_frames` | 3 | 混合帧数达到该值判为渐变 |
@@ -135,7 +135,7 @@ python -m transnet_shots.selfcheck        # 自检：加载模型、设备测速
 ```bash
 curl -X POST http://127.0.0.1:6006/v1/shots -H "X-API-Key: $KEY" -F file=@video.mp4
 curl -X POST http://127.0.0.1:6006/v1/shots -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
-     -d '{"url": "https://example.com/video.mp4", "threshold": 0.5}'
+     -d '{"video_url": "https://example.com/video.mp4", "threshold": 0.5}'
 ```
 
 返回见上文"输出说明"。
@@ -160,7 +160,7 @@ curl -X POST http://127.0.0.1:6006/v1/shots -H "X-API-Key: $KEY" -H "Content-Typ
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `video_url` / `file` | | 视频（二选一；`url` 也可） |
+| `video_url` / `file` | | 视频（二选一） |
 | `fps` | 3 | 镜头内每秒几帧 |
 | `max_side` | 854 | 等比缩放到长边（不放大，宽高取偶数；竖屏为 480×854）；也可改用 `short_side` |
 | `jpeg_quality` | 85 | JPEG 质量（10~100） |
@@ -216,7 +216,7 @@ ffmpeg 一次运行输出全部片段。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `file` / `url` | | 视频 |
+| `video_url` / `file` | | 视频（二选一） |
 | `shots` | | 可选。直接传 `/v1/shots` 返回的 `shots`（JSON 数组），不再重新检测 |
 | `encoder` | auto | `auto`（有可用 NVENC 用 `h264_nvenc`，否则 `libx264`）/ `libx264` / `h264_nvenc` / `copy` |
 | `crf` | 20 | 质量（libx264 为 CRF，NVENC 为 CQ；越小越好） |
@@ -251,6 +251,7 @@ ffmpeg 一次运行输出全部片段。
 | `TRANSNET_RESULT_TTL` | 3600 | 结果压缩包保留时长（秒） |
 | `TRANSNET_PUBLIC_BASE_URL` | 空 | 结果下载地址前缀 |
 | `TRANSNET_DOWNLOAD_USE_PROXY` | 1 | 下载 URL 时是否使用环境变量代理 |
+| `TRANSNET_DOWNLOAD_CONNECT_TIMEOUT` | 15 | 下载 URL 的连接超时（秒） |
 | `TRANSNET_LOG_DIR` | ./logs | 日志目录（`service.log` 按 20MB 轮转） |
 | `TRANSNET_FFMPEG` / `TRANSNET_FFPROBE` | 自动查找 | ffmpeg 路径（`scripts/start.sh` 会优先用 `bin/ffmpeg`） |
 | `TRANSNET_MODEL_DIR` | ./models | 模型目录 |
@@ -329,7 +330,7 @@ docker compose --profile gpu up -d --build    # GPU 镜像（需要 NVIDIA Conta
 
 ```bash
 pip install -r requirements/dev.txt
-pytest -q tests                                         # 单元测试 + 检测 + 接口（20 个）
+pytest -q tests                                         # 单元测试 + 检测 + 抽帧 + 接口（26 个）
 python tools/convert_weights.py                         # TF → PyTorch → ONNX，并校验误差
 python tools/make_test_videos.py                        # 生成渐变 / 可变帧率 / 长视频（data/test/，真实值已知）
 python tools/compare_tf.py data/*.mp4 data/test/*.mp4   # 与原 TF 版逐帧对比
@@ -346,7 +347,7 @@ python tools/compare_outputs.py data/1.mp4 --a onnxruntime:cuda:auto --b onnxrun
 
 - **GPU 没被选中**：看 `/healthz` 的 `selection.inference_benchmark`，`available: false` 时 `error` 写明原因（常见：驱动 < 580 却装了 CUDA 13 版 onnxruntime-gpu）。
 - **NVDEC 没被选中**：NVDEC 解出的整帧需要拷回内存再缩放，在 CPU 核数充足时可能比 CPU 解码慢，这是测速后的正常选择；可用 `TRANSNET_DECODE=nvdec` 强制。
-- **长视频内存**：检测用小图每帧约 4KB（1 小时 30fps 约 420MB）；抽帧时大图只保留一个短缓冲，不随视频长度增长。
+- **长视频内存**：检测用小图每帧约 4KB（1 小时 30fps 约 420MB）；抽帧的第二遍解码只保留目标帧的 JPEG（每张约 70KB，每分钟约 156 张，约 11MB/分钟），其余帧解码后立即丢弃。
 
 ## 引用
 
