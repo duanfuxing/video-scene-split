@@ -35,6 +35,23 @@ class Settings:
     download_use_proxy: bool = field(default_factory=lambda: _str("TRANSNET_DOWNLOAD_USE_PROXY", "1") not in ("0", "false", "no"))
     download_connect_timeout: int = field(default_factory=lambda: _int("TRANSNET_DOWNLOAD_CONNECT_TIMEOUT", 15))
 
+    # 结果存储：local（服务器地址下载压缩包）/ tos（上传火山引擎 TOS）；请求参数 storage 可单独指定
+    storage: str = field(default_factory=lambda: _str("TRANSNET_STORAGE", "local").lower())
+    tos_endpoint: str = field(default_factory=lambda: _str("TRANSNET_TOS_ENDPOINT", "tos-cn-beijing.volces.com"))
+    tos_region: str = field(default_factory=lambda: _str("TRANSNET_TOS_REGION", "cn-beijing"))
+    tos_bucket: str = field(default_factory=lambda: _str("TRANSNET_TOS_BUCKET", ""))
+    tos_ak: str = field(default_factory=lambda: _str("TRANSNET_TOS_AK", ""))
+    tos_sk: str = field(default_factory=lambda: _str("TRANSNET_TOS_SK", ""))
+    tos_prefix: str = field(default_factory=lambda: _str("TRANSNET_TOS_PREFIX", "transnet/").lstrip("/").rstrip("/") + "/")
+    # 签名 URL 用的域名：默认内网（调用方在火山引擎内网下载）；留空同上传域名
+    tos_presign_endpoint: str = field(default_factory=lambda: os.environ.get("TRANSNET_TOS_PRESIGN_ENDPOINT", "tos-cn-beijing.ivolces.com").strip())
+    tos_presign_expires: int = field(default_factory=lambda: _int("TRANSNET_TOS_PRESIGN_EXPIRES", 86400))
+    tos_upload_workers: int = field(default_factory=lambda: max(1, _int("TRANSNET_TOS_UPLOAD_WORKERS", 16)))
+
+    @property
+    def tos_configured(self) -> bool:
+        return bool(self.tos_bucket and self.tos_ak and self.tos_sk)
+
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024

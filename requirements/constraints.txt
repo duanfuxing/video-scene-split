@@ -4,3 +4,4 @@ numpy==2.5.5
 opencv-python-headless==5.1.0.95
 onnxruntime==1.32.0
 onnxruntime-gpu==1.32.0
+tos==2.9.3

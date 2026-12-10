@@ -28,7 +28,7 @@ import time
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -213,8 +213,12 @@ def extract_frames(
     threads: Optional[int] = None,
     deadline: Optional[float] = None,
     cancel: Optional[threading.Event] = None,
+    on_frame: Optional[Callable[["ExtractedFrame"], None]] = None,
 ) -> Tuple[List[ExtractedFrame], dict]:
-    """第二遍顺序解码，只保留目标帧。返回 (帧列表, 耗时统计)。"""
+    """第二遍顺序解码，只保留目标帧。返回 (帧列表, 耗时统计)。
+
+    on_frame：每确定一张输出帧（编码完成、去重判断后）就按时间顺序回调一次，可用于边抽帧边上传。
+    """
     stats = {"extract_ms": 0.0, "encode_ms": 0.0, "encode_cpu_ms": 0.0, "decoder": decoder,
              "targets": len(targets)}
     if not targets:
@@ -236,6 +240,35 @@ def extract_frames(
     last = targets[-1].frame_index
     pool = _get_pool()
     futures: Dict[int, Future] = {}
+    frames: List[ExtractedFrame] = []
+    state = {"next": 0, "prev_gray": None, "prev_shot": None}
+
+    def drain(block: bool):
+        """按时间顺序处理已编码完成的目标帧：去重判断、编号、回调。"""
+        while state["next"] < len(targets):
+            t = targets[state["next"]]
+            fut = futures.get(t.frame_index)
+            if fut is None or (not block and not fut.done()):
+                return
+            data, gray, cpu_ms = fut.result()
+            del futures[t.frame_index]
+            state["next"] += 1
+            stats["encode_cpu_ms"] += cpu_ms
+            # 只与同一镜头内上一张保留的帧比较（很短的镜头只有一张中点帧，不会被去掉）
+            if (opts.dedupe and t.kind == "middle" and state["prev_shot"] == t.shot_index
+                    and float(np.abs(gray - state["prev_gray"]).mean()) < opts.dedupe_threshold):
+                continue
+            state["prev_gray"], state["prev_shot"] = gray, t.shot_index
+            idx = len(frames) + 1
+            f = ExtractedFrame(
+                index=idx, file=f"{idx:05d}.jpg", shot_index=t.shot_index,
+                time_ms=int(round(float(pts_ms[t.frame_index]))), kind=t.kind,
+                width=w, height=h, frame_index=t.frame_index, data=data,
+            )
+            frames.append(f)
+            if on_frame is not None:
+                on_frame(f)
+
     t0 = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     err_buf: List[bytes] = []
@@ -264,7 +297,12 @@ def extract_frames(
             if n in want:
                 yuv = np.frombuffer(bytes(buf), np.uint8).reshape(h * 3 // 2, w)
                 futures[n] = pool.submit(_encode, yuv, opts.jpeg_quality)
+                drain(block=False)
             n += 1
+    except BaseException:
+        for f in futures.values():
+            f.cancel()
+        raise
     finally:
         # 最后一个目标帧之后的部分不需要解码
         if proc.poll() is None:
@@ -278,26 +316,12 @@ def extract_frames(
             f.cancel()
         raise aborted
     if n <= last:
+        for f in futures.values():
+            f.cancel()
         msg = b"".join(err_buf).decode("utf-8", "replace")[-800:]
         raise VideoDecodeError(f"第二遍解码帧数不足（{n}，需要到第 {last} 帧）：{msg}")
 
-    # 按时间顺序做去重（首帧、尾帧不去重），丢弃的帧不输出
-    frames: List[ExtractedFrame] = []
-    prev_gray, prev_shot = None, None
-    for t in targets:
-        data, gray, cpu_ms = futures[t.frame_index].result()
-        stats["encode_cpu_ms"] += cpu_ms
-        # 只与同一镜头内上一张保留的帧比较（很短的镜头只有一张中点帧，不会被去掉）
-        if (opts.dedupe and t.kind == "middle" and prev_shot == t.shot_index
-                and float(np.abs(gray - prev_gray).mean()) < opts.dedupe_threshold):
-            continue
-        prev_gray, prev_shot = gray, t.shot_index
-        idx = len(frames) + 1
-        frames.append(ExtractedFrame(
-            index=idx, file=f"{idx:05d}.jpg", shot_index=t.shot_index,
-            time_ms=int(round(float(pts_ms[t.frame_index]))), kind=t.kind,
-            width=w, height=h, frame_index=t.frame_index, data=data,
-        ))
+    drain(block=True)  # 处理剩余帧（按时间顺序去重）
     stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)  # 解码结束后等待编码完成的时间
     stats["encode_cpu_ms"] = round(stats["encode_cpu_ms"], 1)
     stats["deduped"] = len(targets) - len(frames)

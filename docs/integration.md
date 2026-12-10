@@ -22,7 +22,7 @@
 |---|---|
 | 对外地址 | AutoDL 控制台 → 实例 → "自定义服务" 打开，得到公网 HTTPS 地址（映射容器内 6006 端口），AgentCanvas 访问这个地址 |
 | 访问密钥 | `.env` 的 `TRANSNET_API_KEYS`（逗号分隔可配多个），AgentCanvas 请求头带 `X-API-Key` |
-| 下载地址 | `.env` 的 `TRANSNET_PUBLIC_BASE_URL` 填上面的公网地址，返回的 `archive_url` 即为完整地址 |
+| 结果存储 | 当前 `TRANSNET_STORAGE=tos`（上传 `autodl-transnet` 桶，调用方内网取图）；若改用服务器地址，在 `TRANSNET_PUBLIC_BASE_URL` 填上面的公网地址，返回的 `archive_url` 即为完整地址 |
 | 重启生效 | `bash scripts/stop.sh && bash scripts/start.sh`；实例关机再开机后要重新启动（或用 `deploy/supervisor.conf`） |
 | 并发 | `TRANSNET_MAX_CONCURRENCY`（默认 1，批量提交时可设 2；瓶颈在解码，再高收益不大） |
 
@@ -51,10 +51,27 @@ Content-Type: application/json
 - `shots[]`：`index, start_ms, end_ms, start_frame, end_frame`，**首尾相接**覆盖整段视频；
 - `transitions[]`：`index, kind(cut|gradual), start_ms, end_ms, start_frame, end_frame, score`；
 - `frames[]`：`index（从 1 开始）, file（00001.jpg）, shot_index, time_ms（该帧实际 pts）, kind(head|middle|tail), width, height, bytes`，按时间升序；
-- `archive_url`：压缩包（全部 JPEG + `manifest.json`，内容同 `frames`），保留 1 小时；下载时同样要带 `X-API-Key`；默认是相对路径（`/v1/results/<request_id>/frames.zip`），服务配置 `TRANSNET_PUBLIC_BASE_URL` 后为完整地址；
+- 结果存储为 TOS 时：每帧还有 `key`、`url`，`storage` 给出桶和目录（见下文"结果怎么取"）；
+- 结果存储为服务器地址时：`archive_url` 压缩包（全部 JPEG + `manifest.json`，内容同 `frames`），保留 1 小时；下载时同样要带 `X-API-Key`；默认是相对路径（`/v1/results/<request_id>/frames.zip`），服务配置 `TRANSNET_PUBLIC_BASE_URL` 后为完整地址；
 - `timing_ms: {download, queue, detect, extract, encode, encode_cpu}`、`duration_ms, frame_count, fps_mode, device, elapsed_ms, request_id`。
 
-失败时返回非 200 和 `{"error": {"code", "message", "request_id"}}`，`code` 取值见 README（如 `INVALID_VIDEO` 400、`UNAUTHORIZED` 401、`DOWNLOAD_FAILED` 502、`QUEUE_FULL` 503、`TIMEOUT` 504）。建议 400/401/422 直接报错，502/503/504 重试或回退到另一份部署。
+失败时返回非 200 和 `{"error": {"code", "message", "request_id"}}`，`code` 取值见 README（如 `INVALID_VIDEO` 400、`UNAUTHORIZED` 401、`DOWNLOAD_FAILED` 502、`QUEUE_FULL` 503、`TIMEOUT` 504）。建议 400/401/422 直接报错，502（含 `UPLOAD_FAILED`）/503/504 重试或回退到另一份部署。
+
+### 结果怎么取：TOS（推荐）或服务器地址
+
+服务支持两种结果存储，默认由服务端 `TRANSNET_STORAGE` 决定，请求里传 `"storage": "tos"` 或 `"local"` 可单独指定：
+
+| | `tos`（AutoDL 实例当前默认） | `local` |
+|---|---|---|
+| 帧存放 | 火山引擎 TOS：`autodl-transnet` 桶，`transnet/{YYYYMMDD}/{request_id}/frames/00001.jpg` | 服务所在机器本地，保留 1 小时 |
+| 调用方获取 | 每帧返回 `key` 和签名 `url`（内网域名 `autodl-transnet.tos-cn-beijing.ivolces.com`，24 小时有效），在火山引擎内网直接 GET；或用自己的凭证按 `key` 读取 | GET `archive_url`（带 `X-API-Key`），下载压缩包后解压 |
+| 清单 | `storage.manifest_key`（同 `frames`）、`storage.result_key`（完整返回） | 压缩包内 `manifest.json` |
+| 优点 | 内网下载快、免流量费；不依赖 AutoDL 对外带宽和存活；每张图有独立地址 | 不需要对象存储 |
+
+- AutoDL 上传 TOS 与抽帧并行，实测抽帧结束后只需再等 0.04~0.08 秒；
+- 签名 URL 是用内网域名签的，**只能在火山引擎内网访问**；把域名改成外网会签名失败。需要外网访问时，服务端把 `TRANSNET_TOS_PRESIGN_ENDPOINT` 设为外网域名 `tos-cn-beijing.volces.com`；
+- 如果要把图片地址直接交给方舟（而不是下载后再传），需要先确认方舟能访问的域名（内网或外网签名 URL），按需调整上面的配置；
+- TOS 上的对象不会被服务删除，请在 TOS 控制台为 `transnet/` 前缀配置生命周期规则（例如 7 天）。
 
 ## 3. 抽帧 → 多图请求
 

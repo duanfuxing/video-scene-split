@@ -102,7 +102,7 @@ python -m transnet_shots.selfcheck        # 自检：加载模型、设备测速
 | 413 | `FILE_TOO_LARGE` | 超过 `TRANSNET_MAX_UPLOAD_MB` |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Content-Type 不支持 |
 | 422 | `INVALID_PARAMS` | 参数缺失或超出范围（message 写明哪个参数） |
-| 502 | `DOWNLOAD_FAILED` | URL 下载失败（含对方返回的 HTTP 状态码） |
+| 502 | `DOWNLOAD_FAILED` / `UPLOAD_FAILED` | URL 下载失败（含对方返回的 HTTP 状态码）/ 结果上传 TOS 失败 |
 | 503 | `QUEUE_FULL` / `NOT_READY` / `BACKEND_UNAVAILABLE` | 排队已满 / 正在启动 / 推理后端不可用 |
 | 504 | `TIMEOUT` / `DOWNLOAD_TIMEOUT` | 处理或下载超时 |
 | 500 | `INTERNAL_ERROR` | 未预期的错误（message 含异常类型） |
@@ -168,6 +168,7 @@ curl -X POST http://127.0.0.1:6006/v1/shots -H "X-API-Key: $KEY" -H "Content-Typ
 | `dedupe_threshold` | 2.0 | 32×18 灰度平均绝对差（0~255） |
 | `skip_transitions` | true | 不取渐变转场范围内的帧 |
 | `head_offset_ms` / `tail_offset_ms` / `min_gap_ms` | 50 / 100 / 150 | 见规则 |
+| `storage` | `TRANSNET_STORAGE` | 结果存储：`local`（服务器地址，返回 `archive_url`）/ `tos`（上传火山引擎 TOS，返回每帧 `key` 和签名 `url`） |
 | 检测参数、`timeout_s` | | 与 `/v1/shots` 相同 |
 
 ```bash
@@ -197,7 +198,27 @@ curl -X POST http://127.0.0.1:6006/v1/shots-with-frames -H "X-API-Key: $KEY" -H 
 - `frames` 按时间升序，`index` 从 1 开始全局编号，`file` 为压缩包内文件名；
 - `timing_ms`：`download` 上传接收或 URL 下载；`queue` 排队；`detect` 第一遍解码 + 推理；`extract` 第二遍顺序解码 + 缩放；`encode` 第二遍结束后等待 JPEG 编码完成 + 打包（编码与抽帧并行进行）；`encode_cpu` JPEG 编码累计 CPU 时间；
 - 压缩包：所有 JPEG + `manifest.json`（内容同 `frames`），通过 `archive_url` 下载（需要鉴权），保留 `TRANSNET_RESULT_TTL` 秒（默认 1 小时）后自动删除；下载地址默认是相对路径，设置 `TRANSNET_PUBLIC_BASE_URL` 后返回完整地址；
-- 除上表外还返回 `frame_count, fps_mode, avg_fps, width, height, backend, model, frame_options` 等字段。
+- 除上表外还返回 `frame_count, fps_mode, avg_fps, width, height, backend, model, frame_options, storage` 等字段。
+
+**结果存储为 TOS 时**（`storage=tos`）：帧在抽帧过程中逐张上传（与第二遍解码并行，实测抽帧结束后只需再等 0.04~0.08 秒），返回中：
+
+```json
+{
+  "storage": {"type": "tos", "bucket": "autodl-transnet", "region": "cn-beijing",
+              "prefix": "transnet/20261210/<request_id>/",
+              "manifest_key": "transnet/20261210/<request_id>/manifest.json",
+              "result_key": "transnet/20261210/<request_id>/result.json",
+              "internal_endpoint": "tos-cn-beijing.ivolces.com", "url_expires_at": 1796961600},
+  "frames": [{"index": 1, "file": "00001.jpg", "...": "...",
+              "key": "transnet/20261210/<request_id>/frames/00001.jpg",
+              "url": "https://autodl-transnet.tos-cn-beijing.ivolces.com/transnet/...?X-Tos-Signature=..."}],
+  "timing_ms": {"...": "...", "upload": 80.9}
+}
+```
+
+- 没有 `archive_url`；`manifest.json`（内容同 `frames`）与 `result.json`（完整返回结果）也上传到同一目录；
+- `url` 为签名 URL（默认用内网域名签名、有效期 24 小时），调用方在火山引擎内网直接 GET；也可以用自己的凭证按 `key` 读取；
+- 上传失败返回 502 `UPLOAD_FAILED`；TOS 上的对象由桶的生命周期规则清理（服务不删除）。
 
 **实测耗时**（AutoDL：RTX 4090D，容器 16 核；线程数 8；每秒 3 帧、长边 854；单位：每分钟视频耗时，秒）：
 
@@ -252,6 +273,13 @@ ffmpeg 一次运行输出全部片段。
 | `TRANSNET_PUBLIC_BASE_URL` | 空 | 结果下载地址前缀 |
 | `TRANSNET_DOWNLOAD_USE_PROXY` | 1 | 下载 URL 时是否使用环境变量代理 |
 | `TRANSNET_DOWNLOAD_CONNECT_TIMEOUT` | 15 | 下载 URL 的连接超时（秒） |
+| `TRANSNET_STORAGE` | local | 结果存储默认方式：`local` / `tos`（请求参数 `storage` 可单独指定） |
+| `TRANSNET_TOS_ENDPOINT` / `TRANSNET_TOS_REGION` | tos-cn-beijing.volces.com / cn-beijing | TOS 上传域名与地域（火山引擎外用外网域名，内可用 `.ivolces.com` 内网域名） |
+| `TRANSNET_TOS_BUCKET` / `TRANSNET_TOS_AK` / `TRANSNET_TOS_SK` | 空 | 桶与凭证；三者都配置后才启用 TOS（建议用只对该桶有权限的子账号） |
+| `TRANSNET_TOS_PREFIX` | transnet/ | 对象前缀 |
+| `TRANSNET_TOS_PRESIGN_ENDPOINT` | tos-cn-beijing.ivolces.com | 签名 URL 用的域名（默认内网；留空与上传域名相同） |
+| `TRANSNET_TOS_PRESIGN_EXPIRES` | 86400 | 签名 URL 有效期（秒），0 = 不生成 |
+| `TRANSNET_TOS_UPLOAD_WORKERS` | 16 | 并行上传线程数 |
 | `TRANSNET_LOG_DIR` | ./logs | 日志目录（`service.log` 按 20MB 轮转） |
 | `TRANSNET_FFMPEG` / `TRANSNET_FFPROBE` | 自动查找 | ffmpeg 路径（`scripts/start.sh` 会优先用 `bin/ffmpeg`） |
 | `TRANSNET_MODEL_DIR` | ./models | 模型目录 |
@@ -330,7 +358,8 @@ docker compose --profile gpu up -d --build    # GPU 镜像（需要 NVIDIA Conta
 
 ```bash
 pip install -r requirements/dev.txt
-pytest -q tests                                         # 单元测试 + 检测 + 抽帧 + 接口（26 个）
+pytest -q tests                                         # 单元测试 + 检测 + 抽帧 + 接口 + 存储（31 个）
+TEST_TOS_AK=... TEST_TOS_SK=... pytest -q tests/test_storage.py::test_real_tos   # 真实上传 TOS（前缀 transnet-test/）
 python tools/convert_weights.py                         # TF → PyTorch → ONNX，并校验误差
 python tools/make_test_videos.py                        # 生成渐变 / 可变帧率 / 长视频（data/test/，真实值已知）
 python tools/compare_tf.py data/*.mp4 data/test/*.mp4   # 与原 TF 版逐帧对比

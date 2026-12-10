@@ -272,8 +272,11 @@ class ShotDetector:
         include_scores: bool = False,
         timeout: Optional[float] = None,
         cancel: Optional[threading.Event] = None,
+        on_frame=None,
     ) -> Tuple[DetectResult, List[ExtractedFrame]]:
         """检测镜头并按镜头抽帧（规则见 frames.py）。返回 (结果, 帧列表)。
+
+        on_frame(frame)：每确定一张输出帧就按时间顺序回调（可用于边抽帧边上传）。
 
         第一遍解码 48×27 小图做检测；第二遍顺序解码，只保留目标帧缩放、去重、编码 JPEG。
         result.timing 增加：detect_ms（第一遍，含推理）、extract_ms（第二遍解码与缩放）、
@@ -290,15 +293,24 @@ class ShotDetector:
         shots, transitions = build_result(pred.single[:n], pred.many[:n], fs.pts_ms, fs.end_ms, opts)
         targets = plan_targets(shots, transitions, fs.pts_ms, fs.end_ms, fo)
         frames, st = None, None
+        emitted = [0]
+
+        def _cb(f):
+            emitted[0] += 1
+            if on_frame is not None:
+                on_frame(f)
+
         if self.decoder == "nvdec":
             try:
                 frames, st = extract_frames(video_path, targets, fs.pts_ms, info.width, info.height, fo,
-                                            "nvdec", self.decode_threads, deadline, cancel)
+                                            "nvdec", self.decode_threads, deadline, cancel, _cb)
             except VideoDecodeError as e:
+                if emitted[0]:
+                    raise  # 已经输出过帧（例如已开始上传），不能重来
                 log.warning("第二遍 NVDEC 解码失败，回退 CPU：%s", str(e)[:300])
         if frames is None:
             frames, st = extract_frames(video_path, targets, fs.pts_ms, info.width, info.height, fo,
-                                        "cpu", self.decode_threads, deadline, cancel)
+                                        "cpu", self.decode_threads, deadline, cancel, _cb)
         extra = {
             "detect_ms": round((t1 - t0) * 1000, 1),
             "extract_ms": st["extract_ms"],

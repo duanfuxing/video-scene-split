@@ -47,6 +47,7 @@ from transnet_shots import (
 from transnet_shots.decode import ffmpeg_version
 
 from .config import Settings
+from .storage import TosStorage, UploadError, UploadTimeout
 
 log = logging.getLogger("service")
 
@@ -93,6 +94,7 @@ class State:
         self.started_at = time.time()
         self.processed = 0
         self.failed = 0
+        self.tos: Optional[TosStorage] = None
         for sub in ("uploads", "results"):
             os.makedirs(os.path.join(settings.work_dir, sub), exist_ok=True)
 
@@ -112,6 +114,21 @@ async def lifespan(app: FastAPI):
     app.state.svc = st
     if not settings.api_keys:
         log.warning("未配置 TRANSNET_API_KEYS，接口不鉴权（仅限内网使用）")
+    if settings.storage not in ("local", "tos"):
+        raise RuntimeError("TRANSNET_STORAGE 只能是 local 或 tos")
+    if settings.tos_configured:
+        st.tos = TosStorage(settings)
+        try:
+            await asyncio.to_thread(st.tos.check)
+            log.info("TOS 可用：bucket=%s endpoint=%s prefix=%s", settings.tos_bucket, settings.tos_endpoint,
+                     settings.tos_prefix)
+        except Exception as e:  # noqa: BLE001
+            msg = f"TOS 访问失败：{type(e).__name__}: {getattr(e, 'message', None) or e}"
+            if settings.storage == "tos":
+                raise RuntimeError(msg)
+            log.warning("%s（默认存储为 local，TOS 请求将失败）", msg)
+    elif settings.storage == "tos":
+        raise RuntimeError("TRANSNET_STORAGE=tos 但未配置 TRANSNET_TOS_BUCKET / TRANSNET_TOS_AK / TRANSNET_TOS_SK")
     log.info("加载模型并选择设备 ...")
     st.detector = await asyncio.to_thread(ShotDetector)
     log.info("服务就绪：%s", json.dumps(st.detector.selection, ensure_ascii=False))
@@ -440,6 +457,7 @@ async def healthz(request: Request):
         "processed": st.processed,
         "failed": st.failed,
         "auth": bool(st.settings.api_keys),
+        "storage": {"default": st.settings.storage, "tos": st.tos.describe() if st.tos else None},
         "ffmpeg": ffmpeg_version(),
     }
     if d:
@@ -527,33 +545,72 @@ async def shots_with_frames(request: Request):
     async def handler(st, rid, t0, deadline, params, path, download_ms):
         kw = _detect_params(params)
         fo = _frame_options(params)
-        res, frames = await _run_job(st, deadline, lambda cancel: st.detector.detect_with_frames(
-            path, fo, timeout=deadline - time.monotonic(), cancel=cancel, **kw))
-        rdir = os.path.join(st.settings.work_dir, "results", rid)
-        os.makedirs(rdir, exist_ok=True)
-        zpath = os.path.join(rdir, "frames.zip")
-        tz = time.monotonic()
-        await asyncio.to_thread(write_zip, zpath, frames)
-        zip_ms = round((time.monotonic() - tz) * 1000, 1)
+        storage = p_choice(params, "storage", st.settings.storage, ("local", "tos"))
+        if storage == "tos" and st.tos is None:
+            raise ApiError(422, "INVALID_PARAMS", "服务未配置 TOS（TRANSNET_TOS_*），不能使用 storage=tos")
+        sess = st.tos.session(rid) if storage == "tos" else None
+        try:
+            res, frames = await _run_job(st, deadline, lambda cancel: st.detector.detect_with_frames(
+                path, fo, timeout=deadline - time.monotonic(), cancel=cancel,
+                on_frame=sess.put_frame if sess else None, **kw))
+        except BaseException:
+            if sess:
+                sess.cancel()
+            raise
         out = res.to_dict()
         t = out.pop("timing")
+        manifest = [f.manifest() for f in frames]
+        tz = time.monotonic()
+        if sess:
+            # 帧在抽帧过程中已逐张上传；这里等待完成，再上传 manifest.json 与 result.json
+            for m in manifest:
+                m["key"] = sess.key("frames/" + m["file"])
+                url = st.tos.presign(m["key"])
+                if url:
+                    m["url"] = url
+            try:
+                await asyncio.to_thread(sess.wait, deadline)
+            except UploadTimeout as e:
+                raise ApiError(504, "TIMEOUT", str(e))
+            except UploadError as e:
+                raise ApiError(502, "UPLOAD_FAILED", str(e))
+            out["storage"] = {
+                "type": "tos", "bucket": st.settings.tos_bucket, "region": st.settings.tos_region,
+                "prefix": sess.prefix, "manifest_key": sess.key("manifest.json"), "result_key": sess.key("result.json"),
+                "internal_endpoint": st.settings.tos_presign_endpoint or st.settings.tos_endpoint,
+                "url_expires_at": int(time.time() + st.settings.tos_presign_expires) if st.settings.tos_presign_expires > 0 else None,
+            }
+        else:
+            rdir = os.path.join(st.settings.work_dir, "results", rid)
+            os.makedirs(rdir, exist_ok=True)
+            await asyncio.to_thread(write_zip, os.path.join(rdir, "frames.zip"), frames)
+            out["storage"] = {"type": "local"}
+            out["archive_url"] = _result_url(st, rid, "frames.zip")
+            out["expires_at"] = int(time.time() + st.settings.result_ttl)
+        store_ms = round((time.monotonic() - tz) * 1000, 1)
         out["elapsed_ms"] = int(round((time.monotonic() - t0) * 1000))
         out["timing_ms"] = {
             "download": download_ms,
-            "queue": _queue_ms(out["elapsed_ms"], download_ms, res.elapsed_ms + zip_ms),
+            "queue": _queue_ms(out["elapsed_ms"], download_ms, res.elapsed_ms + store_ms),
             "detect": t["detect_ms"],          # 第一遍解码 + 推理
             "extract": t["extract_ms"],        # 第二遍顺序解码 + 缩放
-            "encode": round(t["encode_ms"] + zip_ms, 1),  # 等待 JPEG 编码完成 + 打包（编码与抽帧并行）
+            "encode": t["encode_ms"],          # 第二遍结束后等待 JPEG 编码完成（编码与抽帧并行）
             "encode_cpu": t["encode_cpu_ms"],  # JPEG 编码累计 CPU 时间
+            ("upload" if sess else "archive"): store_ms,  # 等待 TOS 上传完成 / 打包压缩包
         }
-        out["frames"] = [f.manifest() for f in frames]
+        out["frames"] = manifest
         out["frame_options"] = {k: getattr(fo, k) for k in (
             "fps", "max_side", "short_side", "jpeg_quality", "dedupe", "dedupe_threshold", "skip_transitions",
             "head_offset_ms", "tail_offset_ms", "min_gap_ms")}
-        out["archive_url"] = _result_url(st, rid, "frames.zip")
-        out["expires_at"] = int(time.time() + st.settings.result_ttl)
         out["request_id"] = rid
-        log.info("frames rid=%s 帧=%d 镜头=%d 抽帧=%d（去重 %d） 用时=%dms %s", rid, res.frame_count,
+        if sess:
+            sess.put_json("manifest.json", manifest)
+            sess.put_json("result.json", out)
+            try:
+                await asyncio.to_thread(sess.wait, deadline)
+            except (UploadTimeout, UploadError) as e:
+                raise ApiError(502, "UPLOAD_FAILED", str(e))
+        log.info("frames rid=%s 存储=%s 帧=%d 镜头=%d 抽帧=%d（去重 %d） 用时=%dms %s", rid, storage, res.frame_count,
                  len(res.shots), len(frames), t.get("frames_deduped", 0), out["elapsed_ms"], out["timing_ms"])
         return out
 
