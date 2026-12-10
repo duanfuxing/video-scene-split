@@ -1,49 +1,53 @@
-name: video-scene-split-build
+name: video-scene-split
 
 on:
   push:
     paths:
       - '.github/workflows/ci.yml'
-      - 'Dockerfile'
+      - 'docker/**'
+      - 'requirements/**'
+      - 'transnet_shots/**'
+      - 'service/**'
+      - 'tests/**'
+      - 'models/**'
+  pull_request:
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
-    if: ${{ github.repository == 'duanfuxing/video-scene-split' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Cache Docker layers
-        uses: actions/cache@v3
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-buildx-
+          python-version: '3.12'
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install dependencies
+        run: pip install -r requirements/cpu.txt pytest
+      - name: Test
+        run: pytest -q tests
 
-      - name: Login to DockerHub
-        uses: docker/login-action@v2
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' && github.repository == 'duanfuxing/video-scene-split' && github.ref == 'refs/heads/main' }}
+    strategy:
+      matrix:
+        variant: [cpu, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v4
+      - uses: docker/build-push-action@v6
         with:
-          context: ./
-          file: Dockerfile
+          context: .
+          file: docker/Dockerfile
+          build-args: VARIANT=${{ matrix.variant }}
           push: true
-          tags: |
-            catchoco/video-scene-split:latest
+          tags: catchoco/video-scene-split:${{ matrix.variant }}
           platforms: linux/amd64
-          cache-from: type=local,src=/tmp/.buildx-cache
-          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
-
-      - name: Move cache
-        run: |
-          rm -rf /tmp/.buildx-cache
-          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}

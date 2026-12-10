@@ -1,0 +1,6 @@
+# 版本锁定：两份部署（GPU 实例 / CPU 机器）使用相同版本，保证输出（含 JPEG 字节）完全一致。
+# 这些是 AutoDL 上实测通过的版本（2026-12）。升级时两份部署一起升级，并重跑 tools/compare_outputs.py。
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+onnxruntime-gpu==1.32.0

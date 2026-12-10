@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv*/
+bin/
+logs/
+work/
+docker-data/
+reports/
+data/test/
+.env
+docker/ffmpeg.tar.xz
+.pytest_cache/

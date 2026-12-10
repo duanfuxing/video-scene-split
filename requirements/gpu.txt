@@ -1,0 +1,4 @@
+# NVIDIA GPU（CUDA 12.x + cuDNN 9）。onnxruntime-gpu 的 [cuda,cudnn] 附加项会通过 pip 安装
+# nvidia-* CUDA 运行库，宿主机只需要 NVIDIA 驱动（>= 525），不需要另装 CUDA Toolkit。
+-r base.txt
+onnxruntime-gpu[cuda,cudnn]>=1.21

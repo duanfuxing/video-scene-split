@@ -1,0 +1,4 @@
+# NVIDIA 驱动 < 580（不支持 CUDA 13）的机器用这个文件：onnxruntime-gpu 1.26 及以前面向 CUDA 12 + cuDNN 9，
+# 1.28 起面向 CUDA 13。安装：MODE=gpu GPU_REQ=gpu-cuda12 bash scripts/setup.sh
+-r base.txt
+onnxruntime-gpu[cuda,cudnn]>=1.21,<1.27

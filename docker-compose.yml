@@ -1,31 +1,48 @@
-# gpu service
+# Docker 部署（可选）。配置写在 .env（从 deploy/env.example 复制）。
+#   CPU：docker compose --profile cpu up -d --build
+#   GPU：docker compose --profile gpu up -d --build   （需要 NVIDIA Container Toolkit）
+# 端口默认只绑定本机 127.0.0.1；需要对外提供时把 BIND_ADDR 设为 0.0.0.0，并务必配置 TRANSNET_API_KEYS。
+x-common: &common
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    TRANSNET_HOST: 0.0.0.0
+    TRANSNET_PORT: "6006"
+    TRANSNET_WORK_DIR: /data/work
+    TRANSNET_LOG_DIR: /data/logs
+  volumes:
+    - ./docker-data:/data
+  ports:
+    - "${BIND_ADDR:-127.0.0.1}:${HOST_PORT:-6006}:6006"
+  restart: unless-stopped
+
 services:
-  video_scene_split_test:
-    image: carchoco/video_scene_split_test
-    container_name: video_scene_split_test
-    runtime: nvidia
+  shots-cpu:
+    <<: *common
+    profiles: ["cpu"]
+    image: video-scene-split:cpu
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        VARIANT: cpu
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+
+  shots-gpu:
+    <<: *common
+    profiles: ["gpu"]
+    image: video-scene-split:gpu
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        VARIANT: gpu
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics
-    volumes:
-      - ./:/app
-      - /etc/localtime:/etc/localtime
-      - /etc/timezone:/etc/timezone
-    ports:
-      - "9000:9000"
-    restart: unless-stopped
-    networks:
-      - default_net
-    entrypoint: tail
-    command: ["-f", "/dev/null"]
-
-networks:
-  default_net:
-    driver: bridge
+              count: 1
+              capabilities: [gpu, video, compute, utility]

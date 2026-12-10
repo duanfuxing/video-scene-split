@@ -1,0 +1,13 @@
+.git
+.venv*
+bin
+logs
+work
+docker-data
+reports
+data
+training
+**/__pycache__
+models/tf-saved-model
+*.log
+.env

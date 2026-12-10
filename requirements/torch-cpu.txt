@@ -1,0 +1,2 @@
+# 可选：PyTorch 推理后端（CPU）。安装：pip install -r requirements/torch-cpu.txt --index-url https://download.pytorch.org/whl/cpu
+torch>=2.1
