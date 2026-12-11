@@ -321,7 +321,7 @@ bash scripts/stop.sh
 注意事项（均为实测）：
 
 - **locale**：从 Mac 等机器 SSH 登录时，客户端可能带来服务器上不存在的 `LC_ALL=en_US.UTF-8`（登录时会提示 `setlocale: LC_ALL: cannot change locale`），此时镜像里的 conda Python 一加载 readline 就段错误（新版 pip、pytest 会触发）。`setup.sh`/`start.sh` 已自动改用 `C.UTF-8`；手动执行命令前可以先 `export LC_ALL=C.UTF-8`。
-- **ffmpeg 下载**：AutoDL 访问 GitHub 发布文件常常失败。可以在本机下载同一个静态包上传后安装：
+- **ffmpeg 下载**：`scripts/install_ffmpeg.sh` 先从附加服务桶 `miaobi-videos-services`（`transnet/packs/`，公开地址）下载，再试 GitHub。AutoDL 访问 GitHub 发布文件常常失败；桶也访问不了时，可以在本机下载同一个静态包上传后安装：
   `FFMPEG_TARBALL=/root/autodl-tmp/ffmpeg-n8.1-linux64-gpl.tar.xz bash scripts/install_ffmpeg.sh`；
   或者先配置代理（`export https_proxy=http://127.0.0.1:7890`）再运行。
 - **对外提供端口**：服务默认监听 `0.0.0.0:6006`。在 AutoDL 控制台 → 实例 → "自定义服务" 打开后会得到一个公网 HTTPS 地址（映射到容器 6006 端口），调用方用这个地址访问；把它填到 `TRANSNET_PUBLIC_BASE_URL`，返回的压缩包下载地址就是完整地址。
